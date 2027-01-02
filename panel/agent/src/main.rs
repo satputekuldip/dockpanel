@@ -64,6 +64,10 @@ async fn main() {
     if argv.first().is_some_and(|a| a == services::env_exec::FLAG) {
         std::process::exit(services::env_exec::run(&argv[1..]));
     }
+    // A compose project's deploy: runs outside the sandbox, in its own unit.
+    if argv.first().is_some_and(|a| a == services::compose_project::FLAG) {
+        std::process::exit(services::compose_project::run(&argv[1..]).await);
+    }
     // An unrecognised option must be an ERROR, not a daemon. Every version
     // before this one ignored its arguments entirely and went straight to
     // binding the agent socket, so `dockpanel-agent --anything` silently
@@ -243,6 +247,7 @@ async fn main() {
         .merge(routes::backup_drill::router())
         .merge(routes::deploy::router())
         .merge(routes::git_build::router())
+        .merge(routes::compose_projects::router())
         .merge(routes::smtp::router())
         .merge(routes::wordpress::router())
         .merge(routes::cms::router())

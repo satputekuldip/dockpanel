@@ -1,5 +1,5 @@
 name: Deploy to DockPanel
-description: Deploy a DockPanel git deployment from GitHub Actions with OIDC. No stored secrets.
+description: Deploy a DockPanel git deployment or compose project from GitHub Actions with OIDC. No stored secrets.
 author: DockPanel
 branding:
   icon: upload-cloud
@@ -10,12 +10,19 @@ inputs:
     description: Base URL of your DockPanel, for example https://panel.example.com
     required: true
   deploy-id:
-    description: ID (UUID) of the git deployment in DockPanel
-    required: true
+    description: ID (UUID) of the git deployment in DockPanel. Set this or project-id.
+    required: false
+    default: ""
+  project-id:
+    description: >
+      ID (UUID) of the compose project in DockPanel. Set this or deploy-id. The
+      version to deploy is read from the tag the workflow runs for.
+    required: false
+    default: ""
   audience:
     description: >
       Audience to request in the OIDC token. Must match the audience configured
-      on the deployment's trust. Defaults to the origin of panel-url.
+      on the deployment's or project's trust. Defaults to the origin of panel-url.
     required: false
     default: ""
   wait:
@@ -37,7 +44,9 @@ outputs:
   state:
     description: "Final state: succeeded, failed, running (when not waiting or timed out) or unknown"
   commit:
-    description: Commit the panel deployed, when known
+    description: Commit the panel deployed, when known (git deployments only)
+  version:
+    description: Version the panel deploys (compose projects only)
 
 runs:
   using: node24

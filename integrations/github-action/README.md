@@ -1,6 +1,6 @@
 # DockPanel deploy action
 
-Deploy a [DockPanel](https://github.com/ovexro/dockpanel) git deployment from GitHub Actions, authenticated with GitHub's OIDC token. No secrets are stored in GitHub or in the panel.
+Deploy a [DockPanel](https://github.com/ovexro/dockpanel) git deployment or compose project from GitHub Actions, authenticated with GitHub's OIDC token. No secrets are stored in GitHub or in the panel.
 
 ```yaml
 - uses: ovexro/dockpanel/integrations/github-action@<release tag>
@@ -137,12 +137,64 @@ The trust decides who may trigger a deploy. What gets deployed is always the hea
           wait: false
 ```
 
+## Compose projects
+
+A **compose project** is an app that already runs with Docker Compose in a folder on the server. The workflow builds and pushes its image; DockPanel then sets the new version in the folder's `.env` and restarts it. Use `project-id` instead of `deploy-id`:
+
+```yaml
+name: Release
+
+on:
+  push:
+    tags: ['v*']
+
+permissions:
+  contents: read
+
+jobs:
+  image:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - uses: actions/checkout@v4
+      - uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - run: |
+          image="ghcr.io/acme/my-app:${GITHUB_REF_NAME#v}"
+          docker build -t "$image" .
+          docker push "$image"
+
+  deploy:
+    needs: image
+    runs-on: ubuntu-latest
+    permissions:
+      id-token: write
+    steps:
+      - uses: ovexro/dockpanel/integrations/github-action@<release tag>
+        with:
+          panel-url: "https://panel.example.com"
+          project-id: "3f2c9a7e-1b4d-4e8f-9c21-7a5d0e6b8f13"
+```
+
+- The version comes from the tag in the OIDC token, without the project's tag prefix: `v1.5.1` deploys `1.5.1`. Nothing in the workflow can name another version, and a run for a branch is refused.
+- `needs: image` makes the deploy wait until the image is published.
+- If the new version does not become healthy, DockPanel puts the version before back and the step fails. This does not undo database migrations.
+- `timeout` must cover the pull, the project's health wait, and a second health wait for a rollback. Raise it if the project waits long for health.
+
+Setup of the project in the panel: [Compose projects](../../docs/guides/git-deploy.md#compose-projects).
+
 ## Inputs
 
 | Input | Required | Default | Description |
 |---|---|---|---|
 | `panel-url` | yes | | Base URL of your panel, for example `https://panel.example.com`. A trailing slash is removed. |
-| `deploy-id` | yes | | ID (UUID) of the git deployment. |
+| `deploy-id` | one of the two | | ID (UUID) of the git deployment. |
+| `project-id` | one of the two | | ID (UUID) of the compose project. Set either this or `deploy-id`, not both. |
 | `audience` | no | origin of `panel-url` | Audience to request in the OIDC token. Must match the trust's audience. |
 | `wait` | no | `true` | Wait for the deployment to finish, and fail the step if it fails. |
 | `timeout` | no | `900` | How many seconds to wait. |
@@ -154,11 +206,14 @@ The trust decides who may trigger a deploy. What gets deployed is always the hea
 |---|---|
 | `deploy-id` | ID of the deployment run the panel started. |
 | `state` | `succeeded`, `failed`, `running` (with `wait: false`, or after a timeout) or `unknown`. |
-| `commit` | The commit the panel deployed, when the panel reports it. |
+| `commit` | The commit the panel deployed, when the panel reports it. Empty for a compose project. |
+| `version` | The version the panel deploys. Compose projects only. |
 
-The action also writes a job summary with the deployment name, branch, run ID, commit, state and duration.
+The action also writes a job summary with the deployment name, branch, run ID, commit, state and duration. For a compose project it has the version, the version before and whether it was rolled back instead of the branch and commit.
 
 ## Which commit is deployed
+
+This is about git deployments; a compose project deploys the version in the tag.
 
 DockPanel deploys the head of the branch configured on the git deployment. It doesn't deploy `GITHUB_SHA`. If the branch has moved on since the workflow started, or the workflow ran for another branch or a tag, the deployed commit is different, and the action shows a warning. To deploy the exact commit that was tested, run the workflow on the deployment's branch and keep that branch's history linear.
 
@@ -169,10 +224,12 @@ DockPanel deploys the head of the branch configured on the git deployment. It do
 | `GitHub did not provide an OIDC token` | Add `permissions: id-token: write` to the workflow or job. Pull requests from forks never get a token. |
 | HTTP 401 | The token was rejected. Usually the audience doesn't match: set `audience` to the value configured on the trust, or clear it on both sides. It can also mean the token was already used, or the panel's clock is wrong. |
 | HTTP 403 | The token is valid but doesn't match the trust policy. Check that the repository, ref and environment in DockPanel match the workflow. The error message names the mismatch. A repository that was deleted and created again under the same name is also rejected, because the trust is pinned to the repository ID. |
-| HTTP 404 | No GitHub OIDC trust is configured for this deployment, or `deploy-id` is wrong. |
+| HTTP 403 for a compose project | The ref must also be a tag that starts with the project's tag prefix, and the rest must be an image tag. |
+| HTTP 404 | No GitHub OIDC trust is configured for this deployment or project, or its ID is wrong. |
 | HTTP 409 `Deploy already in progress` | Another deploy of this deployment is running. Use a `concurrency:` group in the workflow so runs wait for each other. |
 | HTTP 409 `active critical/major incident` | A monitor on this deployment's domain has an open critical or major incident, and DockPanel blocks the deploy until it is resolved. |
 | HTTP 409 `requires approval from another admin` | The deployment has approval turned on, and CI can't approve itself. Turn approval off in DockPanel and add required reviewers to a GitHub environment instead. |
+| HTTP 422 | The compose project can't be deployed as it is on the server, for example because its `.env` is missing. Deploy it once from the panel to see why. |
 | HTTP 502 | The panel couldn't reach GitHub's signing keys or the deploy target server. The action retries once. |
 | State `unknown` | The panel lost track of the deploy, usually because it restarted during the deploy, or can no longer say how the post-deploy command ended. Check the deployment's history in DockPanel. |
 | Timed out | The deploy took longer than `timeout`. It may still finish, so check the panel, then raise `timeout`. |

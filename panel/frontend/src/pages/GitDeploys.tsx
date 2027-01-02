@@ -1,11 +1,19 @@
 import { useAuth } from "../context/AuthContext";
-import { Navigate } from "react-router-dom";
+import { Navigate, useSearchParams } from "react-router-dom";
 import { useState, useEffect } from "react";
 import { createPortal } from "react-dom";
 import { api } from "../api";
 import ProvisionLog from "../components/ProvisionLog";
 import ConfirmDialog from "../components/ConfirmDialog";
 import GithubOidcTrust from "../components/GithubOidcTrust";
+import ComposeProjects from "../components/ComposeProjects";
+import TabBar from "../components/TabBar";
+import { useServer } from "../context/ServerContext";
+
+const TABS = [
+  { id: "git", label: "Git repositories" },
+  { id: "compose", label: "Compose projects" },
+] as const;
 
 /**
  * Hide credentials embedded in a repository URL before it reaches the screen.
@@ -134,6 +142,9 @@ function statusBadge(status: string) {
 export default function GitDeploys() {
   const { user } = useAuth();
   if (!user || user.role !== "admin") return <Navigate to="/" replace />;
+  const { activeServerId } = useServer();
+  const [params, setParams] = useSearchParams();
+  const tab = params.get("tab") === "compose" ? "compose" : "git";
   const [deploys, setDeploys] = useState<GitDeploy[]>([]);
   const [loading, setLoading] = useState(true);
   const [selected, setSelected] = useState<GitDeploy | null>(null);
@@ -552,8 +563,16 @@ export default function GitDeploys() {
     }
   };
 
+  const tabs = (
+    <TabBar tabs={TABS} label="Git Deploy sections" current={tab} onSelect={(next) => setParams(next === "git" ? {} : { tab: next })} />
+  );
+
   return (
-    <div className="animate-fade-up">
+    <>
+    {/* Keyed, so that one server's projects are never shown under another. */}
+    {tab === "compose" && <ComposeProjects key={activeServerId} tabs={tabs} />}
+    {/* Hidden, not unmounted: a build log that is streaming keeps its place. */}
+    <div className="animate-fade-up" hidden={tab !== "git"}>
       {/* Header */}
       <div className="page-header">
         <div>
@@ -569,6 +588,8 @@ export default function GitDeploys() {
           </button>
         </div>
       </div>
+
+      {tab === "git" && tabs}
 
       <div className="p-6 lg:p-8">
 
@@ -1026,7 +1047,10 @@ export default function GitDeploys() {
 
           {/* GitHub Actions (OIDC) */}
           {/* Keyed, so a save still in flight cannot fill another deployment's form. */}
-          <GithubOidcTrust key={selected.id} deployId={selected.id} deployName={selected.name} branch={selected.branch} />
+          <GithubOidcTrust
+            key={selected.id}
+            target={{ kind: "git-deploy", id: selected.id, name: selected.name, branch: selected.branch }}
+          />
 
           {/* Deploy History */}
           {history.length > 0 && (
@@ -1699,5 +1723,6 @@ export default function GitDeploys() {
         document.body
       )}
     </div>
+    </>
   );
 }

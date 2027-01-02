@@ -6,7 +6,7 @@
 
 <p align="center">
   <strong>The most feature-packed free server panel ever built.</strong><br>
-  Self-hosted. Docker-native. Written in Rust. Panel services run on <strong>~49MB of RAM</strong>. 862 HTTP routes. 144 app templates. 5578 regression assertions. ~58MB binaries. Zero subscriptions.
+  Self-hosted. Docker-native. Written in Rust. Panel services run on <strong>~49MB of RAM</strong>. 872 HTTP routes. 144 app templates. 5578 regression assertions. ~58MB binaries. Zero subscriptions.
 </p>
 
 <p align="center">
@@ -181,7 +181,7 @@ found, including what is still broken.
 - **Site Analytics** — Visitors, page views, referrers, countries and status codes per site, from the server's own logs. Off by default; optional cookieless tracking script.
 - **Databases** — MariaDB/PostgreSQL in Docker. Built-in SQL browser, visual schema browser, scheduled dump/restore. Auto-cleanup on site delete.
 - **Docker Apps** — 144 templates across 14 categories (AI, CMS, Database, Media, Monitoring, and more). Compose stacks. Resource limits. GPU passthrough.
-- **Git Deploy** — Push-to-deploy. Atomic zero-downtime deploys (Capistrano-style). Nixpacks (30+ languages). Preview environments. Deploy from GitHub Actions with OIDC, no stored secret.
+- **Git Deploy** — Push-to-deploy. Atomic zero-downtime deploys (Capistrano-style). Nixpacks (30+ languages). Preview environments. Deploy from GitHub Actions with OIDC, no stored secret. Move an existing Docker Compose project to a new version, with automatic rollback.
 - **WordPress Toolkit** — Multi-site dashboard, vulnerability scanning, security hardening, bulk updates.
 - **CMS Install** — WordPress, Laravel, Drupal, Joomla, Symfony, CodeIgniter — one click.
 - **Backups** — Scheduled, S3/SFTP remote destinations, one-click restore.

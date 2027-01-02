@@ -1,7 +1,8 @@
 'use strict';
 
-// DockPanel deploy action: trigger a git deployment with a GitHub Actions OIDC
-// token and follow it to the end. Node built-ins and global fetch only.
+// DockPanel deploy action: trigger a git deployment or a compose project with a
+// GitHub Actions OIDC token and follow it to the end. Node built-ins and global
+// fetch only.
 
 const fs = require('node:fs');
 const os = require('node:os');
@@ -142,8 +143,14 @@ const TRIGGER_HINTS = {
   409: 'The panel refused to start the deployment right now.',
 };
 
+const PROJECT_TRIGGER_HINTS = {
+  ...TRIGGER_HINTS,
+  403: "The token does not match the project's trust policy (repository, tag or environment), or the tag holds no version.",
+  404: "No GitHub OIDC trust is configured for this compose project. Open it in DockPanel and set up the 'GitHub Actions (OIDC)' card.",
+};
+
 async function trigger(env, ctx) {
-  const path = `/api/oidc/github/git-deploys/${encodeURIComponent(ctx.deployId)}/deploy`;
+  const path = `${ctx.targetPath}/deploy`;
   // The same key on the retry: if the first request did start the deploy and only
   // its answer was lost, the panel returns that deploy instead of refusing.
   const headers = { 'Idempotency-Key': crypto.randomUUID() };
@@ -173,7 +180,7 @@ async function trigger(env, ctx) {
       continue;
     }
     const msg = serverMessage(res, body);
-    const hint = TRIGGER_HINTS[res.status];
+    const hint = (ctx.isProject ? PROJECT_TRIGGER_HINTS : TRIGGER_HINTS)[res.status];
     throw new ActionError(`Deploy request failed (HTTP ${res.status}): ${msg}${hint ? ` -- ${hint}` : ''}`);
   }
 }
@@ -190,7 +197,7 @@ function stepLine(s) {
 }
 
 async function waitFor(env, ctx, runId) {
-  const path = `/api/oidc/github/git-deploys/${encodeURIComponent(ctx.deployId)}/deploys/${encodeURIComponent(runId)}`;
+  const path = `${ctx.targetPath}/deploys/${encodeURIComponent(runId)}`;
   const deadline = Date.now() + ctx.timeoutMs;
   const lastStatus = new Map();
   let seen = 0;
@@ -250,14 +257,34 @@ function failureMessage(status) {
   return `${where}. The output is in the deployment's history in DockPanel.`;
 }
 
+function projectFailureMessage(status) {
+  const steps = status && Array.isArray(status.steps) ? status.steps : [];
+  // The first one: a rollback that failed as well comes after the step that caused it.
+  const failed = steps.find((s) => s && s.status === 'error');
+  if (!failed) return "Deployment failed. The reason is in the project's history in DockPanel.";
+  const previous = status && status.previous_version ? ` (${status.previous_version})` : '';
+  let after;
+  if (status && status.rolled_back) after = `The previous version${previous} is in use. Database migrations are not undone.`;
+  else if (failed.step === 'prepare') after = 'Nothing was changed on the server.';
+  else after = `DockPanel could not confirm that the previous version${previous} is running: check the server.`;
+  return (
+    `Deployment failed at "${failed.label || failed.step}". ${after} ` +
+    "The output is in the project's history in DockPanel."
+  );
+}
+
 // ---------------------------------------------------------------------------
 // Main
 
 function readContext(env) {
   const rawUrl = getInput(env, 'panel-url');
   const deployId = getInput(env, 'deploy-id');
+  const projectId = getInput(env, 'project-id');
   if (!rawUrl) throw new ActionError("Input 'panel-url' is required");
-  if (!deployId) throw new ActionError("Input 'deploy-id' is required");
+  if (deployId && projectId) throw new ActionError("Set either 'deploy-id' or 'project-id', not both");
+  if (!deployId && !projectId) {
+    throw new ActionError("Input 'deploy-id' (a git deployment) or 'project-id' (a compose project) is required");
+  }
   let parsed;
   try {
     parsed = new URL(rawUrl);
@@ -275,7 +302,11 @@ function readContext(env) {
   const pollS = parseSeconds(getInput(env, 'poll-interval'), 'poll-interval', 5);
   return {
     panelUrl,
-    deployId,
+    isProject: !!projectId,
+    targetId: projectId || deployId,
+    targetPath: projectId
+      ? `/api/oidc/github/compose-projects/${encodeURIComponent(projectId)}`
+      : `/api/oidc/github/git-deploys/${encodeURIComponent(deployId)}`,
     audience: getInput(env, 'audience', parsed.origin),
     wait: parseBool(getInput(env, 'wait', 'true'), 'wait'),
     timeoutMs: parseSeconds(getInput(env, 'timeout'), 'timeout', 900) * 1000,
@@ -295,17 +326,20 @@ async function run(env = process.env) {
   let deploy = null;
   let state = 'unknown';
   let commit = '';
+  let last = null;
   try {
     ctx = readContext(env);
 
-    log.group(`Starting DockPanel deploy ${ctx.deployId}`);
+    log.group(`Starting DockPanel deploy ${ctx.targetId}`);
     try {
       deploy = await trigger(env, ctx);
     } finally {
       log.endGroup();
     }
     setOutput(env, 'deploy-id', deploy.deploy_id);
-    log.info(`Started '${deploy.name || ctx.deployId}' on branch ${deploy.branch || '?'} (run ${deploy.deploy_id})`);
+    if (ctx.isProject) setOutput(env, 'version', deploy.version);
+    const what = ctx.isProject ? `at version ${deploy.version || '?'}` : `on branch ${deploy.branch || '?'}`;
+    log.info(`Started '${deploy.name || ctx.targetId}' ${what} (run ${deploy.deploy_id})`);
 
     if (!ctx.wait) {
       state = 'running';
@@ -323,11 +357,12 @@ async function run(env = process.env) {
       log.endGroup();
     }
     state = result.state;
-    commit = (result.last && result.last.commit) || '';
+    last = result.last;
+    commit = (last && last.commit) || '';
     setOutput(env, 'state', state);
     setOutput(env, 'commit', commit);
 
-    if (commit && env.GITHUB_SHA && !commit.startsWith(env.GITHUB_SHA) && !env.GITHUB_SHA.startsWith(commit)) {
+    if (!ctx.isProject && commit && env.GITHUB_SHA && !commit.startsWith(env.GITHUB_SHA) && !env.GITHUB_SHA.startsWith(commit)) {
       log.warning(
         `DockPanel deployed ${commit.slice(0, 12)}, not this workflow's commit ${env.GITHUB_SHA.slice(0, 12)}. ` +
           `The panel always deploys the head of the deployment's configured branch (${deploy.branch || 'unknown'}), ` +
@@ -336,11 +371,12 @@ async function run(env = process.env) {
     }
 
     if (state === 'succeeded') {
-      log.notice(`Deployed ${deploy.name || ctx.deployId}${commit ? ` at ${commit.slice(0, 12)}` : ''}`);
+      if (ctx.isProject) log.notice(`Deployed ${deploy.name || ctx.targetId} version ${deploy.version || '?'}`);
+      else log.notice(`Deployed ${deploy.name || ctx.targetId}${commit ? ` at ${commit.slice(0, 12)}` : ''}`);
       return 0;
     }
     if (state === 'failed') {
-      log.error(failureMessage(result.last));
+      log.error(ctx.isProject ? projectFailureMessage(last) : failureMessage(last));
       return 1;
     }
     if (result.timedOut) {
@@ -349,7 +385,7 @@ async function run(env = process.env) {
     }
     log.error(
       `${result.note ? `${result.note} ` : ''}The deployment's outcome is unknown; the panel may have restarted mid-deploy. ` +
-        "Check the deployment's history in DockPanel.",
+        `Check the ${ctx.isProject ? 'project' : 'deployment'}'s history in DockPanel.`,
     );
     return 1;
   } catch (e) {
@@ -366,10 +402,20 @@ async function run(env = process.env) {
         env,
         `### DockPanel deploy: ${state}\n\n` +
           summaryTable([
-            ['Deployment', deploy.name || ctx.deployId],
-            ['Branch', deploy.branch],
-            ['Run ID', deploy.deploy_id],
-            ['Commit', commit ? `\`${commit.slice(0, 12)}\`` : ''],
+            ...(ctx.isProject
+              ? [
+                  ['Project', deploy.name || ctx.targetId],
+                  ['Version', deploy.version],
+                  ['Previous version', last && last.previous_version],
+                  ['Rolled back', last && last.rolled_back ? 'yes' : 'no'],
+                  ['Run ID', deploy.deploy_id],
+                ]
+              : [
+                  ['Deployment', deploy.name || ctx.targetId],
+                  ['Branch', deploy.branch],
+                  ['Run ID', deploy.deploy_id],
+                  ['Commit', commit ? `\`${commit.slice(0, 12)}\`` : ''],
+                ]),
             ['State', state],
             ['Duration', `${Math.round((Date.now() - started) / 1000)}s`],
           ]) +

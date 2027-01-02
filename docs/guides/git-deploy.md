@@ -11,6 +11,10 @@ Git Deploy lets you push code to a Git repository and have DockPanel automatical
 - **Preview environments** with TTL-based auto-cleanup
 - **Rollback** to any previous deployment
 
+An app that already runs with Docker Compose in a folder on the server is a
+[compose project](#compose-projects): DockPanel builds nothing and only moves it to a
+new version.
+
 ## Create a Git Deployment
 
 ### From the Panel
@@ -168,7 +172,7 @@ the panel shows has it filled in.
 | Input | Default | Meaning |
 |-------|---------|---------|
 | `panel-url` | — (required) | Base URL of the panel; GitHub's runners must be able to reach it |
-| `deploy-id` | — (required) | ID (UUID) of the Git Deploy |
+| `deploy-id` | — (required) | ID (UUID) of the Git Deploy. A [compose project](#compose-projects) uses `project-id` instead |
 | `audience` | origin of `panel-url` | Must equal the trust policy's audience |
 | `wait` | `true` | Wait for the deploy to finish and fail the step if it fails |
 | `timeout` | `900` | Seconds to wait |
@@ -206,6 +210,119 @@ the trust's audience as `audience`.
   records `git_deploy.oidc_deploy` with the repository, ref, commit, actor, event,
   run ID, workflow and environment from the token. Setting the policy is also written
   to the security audit log.
+
+## Compose projects
+
+A compose project is an app that **already exists** in a folder on a server, for example
+`/home/ubuntu/projects/my-app` with a `compose.yml` and a `.env`. Your CI builds and pushes
+the image. DockPanel then does what you would do over SSH: it changes the version in `.env`,
+pulls, runs `docker compose up -d`, and checks that the app is healthy.
+
+It is not a Git Deploy: nothing is cloned or built, and there is no webhook, schedule,
+preview, domain or certificate. Because the server's own `docker compose` runs the project,
+sidecars, external networks, `env_file` and one-shot jobs work as they do by hand.
+
+### Before you add one
+
+- The compose file takes the image version from a variable, and `.env` sets that variable
+  exactly once:
+
+  ```yaml
+  # compose.yml
+  services:
+    app:
+      image: ghcr.io/acme/my-app:${IMAGE_TAG}
+  ```
+
+  ```sh
+  # .env
+  IMAGE_TAG=1.5.0
+  ```
+
+- The service should have a `healthcheck`. Without one, DockPanel can only check that its
+  container is still running, and has not restarted, 10 seconds after the start.
+- If the image is in a **private registry**, log the server in first: **Docker Apps** →
+  **Registries**, then enter the registry (for example `ghcr.io`), a user name and a token
+  that may read the image. The login belongs to the server that is selected in the panel. A
+  `docker login` you ran in your own shell is not used.
+
+### Add the project
+
+Go to **Git Deploy** → **Compose projects** → **Add project**. Only administrators can, and
+each sees the projects they added on the selected server.
+
+| Field | Example | Meaning |
+|-------|---------|---------|
+| Name | `my-app` | What the panel calls it |
+| Folder | `/home/ubuntu/projects/my-app` | Full path of the folder with `compose.yml` and `.env` |
+| Version variable | `IMAGE_TAG` | The variable in `.env` that holds the version |
+| Service to check | `app` | The compose service that must be healthy after a deploy |
+| Tag prefix | `v` | Removed from a git tag to get the version: `v1.5.1` deploys `1.5.1`. May be empty |
+| Wait for health | `120` | Seconds the service may take to become healthy, 10 to 900 |
+
+Saving checks the folder, and deploys nothing.
+
+### Deploy a version
+
+Open the project, enter a version such as `1.5.1` and press **Deploy**. An older version
+works too. One deploy of a project runs at a time.
+
+If the pull, the start or the health check fails, DockPanel puts the version before back in
+`.env` and, when the containers were already being replaced, starts it again. The history
+marks the deploy **rolled back** only when the version before is confirmed to be in use.
+
+> **A rollback does not undo database migrations.** If the new version changed the database
+> before it failed, the version before runs against the changed database. Write migrations
+> that the version before can live with, and have a backup.
+
+### Deploy from GitHub Actions
+
+In the project's **GitHub Actions (OIDC)** card, enter the repository and save. It works as
+[described above](#deploy-from-github-actions-oidc), with these differences:
+
+- **Ref** is required and must start with `refs/tags/`. The panel fills in `refs/tags/v*`,
+  with the project's own tag prefix.
+- **The version comes only from the tag** in GitHub's signed token. The workflow cannot ask
+  for another one, and a tag without the prefix is refused.
+- The action takes `project-id` instead of `deploy-id`, and has an output `version`.
+
+The card shows a complete workflow. Its shape:
+
+```yaml
+on:
+  push:
+    tags: ['v*']
+
+permissions:
+  contents: read
+
+jobs:
+  image:
+    # builds the image and pushes it as ghcr.io/acme/my-app:1.5.1 for tag v1.5.1
+
+  deploy:
+    needs: image   # the image must be published before the server pulls it
+    runs-on: ubuntu-latest
+    permissions:
+      id-token: write
+    steps:
+      - uses: ovexro/dockpanel/integrations/github-action@<release tag>
+        with:
+          panel-url: "https://panel.example.com"
+          project-id: "00000000-0000-0000-0000-000000000000"
+```
+
+To have a person confirm each release, name a GitHub environment with required reviewers in
+the card. If the project waits long for health, raise the action's `timeout` (900 seconds by
+default): it has to cover the pull and, after a failure, a second wait for the version before.
+
+### What DockPanel does not do
+
+- **`compose.yml` and `.env` stay yours to maintain.** DockPanel changes the one version line
+  and nothing else. A release that needs a new setting or service needs you to edit the files
+  before you deploy it.
+- **Deleting a project only removes it from the panel**, with its history and GitHub trust.
+  The folder and the containers are left alone, and the app keeps running.
 
 ## Deploy Keys (Private Repositories)
 

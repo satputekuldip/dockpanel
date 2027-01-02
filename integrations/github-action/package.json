@@ -2,7 +2,7 @@
   "name": "dockpanel-deploy-action",
   "version": "1.0.0",
   "private": true,
-  "description": "GitHub Action: deploy a DockPanel git deployment with GitHub Actions OIDC",
+  "description": "GitHub Action: deploy a DockPanel git deployment or compose project with GitHub Actions OIDC",
   "type": "commonjs",
   "main": "index.js",
   "license": "AGPL-3.0-only",

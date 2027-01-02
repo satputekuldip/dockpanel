@@ -10,6 +10,7 @@ pub mod backup_schedules;
 pub mod backups;
 pub mod branding_assets;
 pub mod cdn;
+pub mod compose_projects;
 pub mod dashboard;
 pub mod oauth;
 pub mod crons;
@@ -1292,6 +1293,15 @@ pub fn router() -> Router<AppState> {
         .route("/api/git-deploys/{id}/oidc", get(oidc_deploy::get_trust).put(oidc_deploy::put_trust).delete(oidc_deploy::delete_trust))
         .route("/api/oidc/github/git-deploys/{id}/deploy", post(oidc_deploy::trigger))
         .route("/api/oidc/github/git-deploys/{id}/deploys/{deploy_id}", get(oidc_deploy::status))
+        // Compose projects: move an existing folder on a server to a new image version
+        .route("/api/compose-projects", get(compose_projects::list).post(compose_projects::create))
+        .route("/api/compose-projects/{id}", get(compose_projects::get_one).put(compose_projects::update).delete(compose_projects::remove))
+        .route("/api/compose-projects/{id}/deploy", post(compose_projects::deploy))
+        .route("/api/compose-projects/{id}/deploys", get(compose_projects::deploys))
+        .route("/api/compose-projects/{id}/deploys/{deploy_id}", get(compose_projects::deploy_detail))
+        .route("/api/compose-projects/{id}/oidc", get(compose_projects::get_trust).put(compose_projects::put_trust).delete(compose_projects::delete_trust))
+        .route("/api/oidc/github/compose-projects/{id}/deploy", post(compose_projects::oidc_trigger))
+        .route("/api/oidc/github/compose-projects/{id}/deploys/{deploy_id}", get(compose_projects::oidc_status))
         // Deploy Approvals
         .route("/api/deploy-approvals", get(git_deploys::list_approvals))
         .route("/api/deploy-approvals/{id}/approve", post(git_deploys::approve_deploy))

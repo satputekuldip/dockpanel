@@ -37,6 +37,25 @@ pub fn user_ids(name: &str) -> Option<(u32, u32)> {
     })
 }
 
+/// The home directory of the user with this uid.
+pub fn home_of(uid: u32) -> Option<std::path::PathBuf> {
+    use std::os::unix::ffi::OsStrExt;
+    lookup(|buf| {
+        let mut entry: libc::passwd = unsafe { std::mem::zeroed() };
+        let mut found: *mut libc::passwd = std::ptr::null_mut();
+        // SAFETY: every pointer refers to a live local of the size passed.
+        let rc = unsafe {
+            libc::getpwuid_r(uid, &mut entry, buf.as_mut_ptr(), buf.len(), &mut found)
+        };
+        let home = (rc == 0 && !found.is_null() && !entry.pw_dir.is_null()).then(|| {
+            // SAFETY: on success `pw_dir` is a C string inside `buf`, still alive here.
+            let dir = unsafe { std::ffi::CStr::from_ptr(entry.pw_dir) };
+            std::path::PathBuf::from(std::ffi::OsStr::from_bytes(dir.to_bytes()))
+        });
+        (rc, home)
+    })
+}
+
 /// The gid of the group called `name`.
 pub fn group_id(name: &str) -> Option<u32> {
     let name = CString::new(name).ok()?;
@@ -61,6 +80,7 @@ mod tests {
         assert_eq!(group_id("root"), Some(0));
         assert_eq!(user_ids("dp-no-such-user"), None);
         assert_eq!(group_id("dp-no-such-group"), None);
+        assert_eq!(home_of(0), Some("/root".into()));
         assert_eq!(user_ids("a\0b"), None);
     }
 

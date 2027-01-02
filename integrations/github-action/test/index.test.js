@@ -236,3 +236,139 @@ test('retries once on 502, and does not loop on 409', async (t) => {
   assert.match(r.stdout, /::warning::Panel answered HTTP 502 \(<html>Bad gateway<\/html>\); retrying once/);
   assert.match(r.stdout, /::error::Deploy request failed \(HTTP 409\): Deploy already in progress/);
 });
+
+const PROJECT_ID = '22222222-3333-4444-5555-666666666666';
+const projectDeployPath = `/api/oidc/github/compose-projects/${PROJECT_ID}/deploy`;
+const projectStatusPath = `/api/oidc/github/compose-projects/${PROJECT_ID}/deploys/${RUN_ID}`;
+const PROJECT = { 'INPUT_DEPLOY-ID': '', 'INPUT_PROJECT-ID': PROJECT_ID };
+
+function projectServer(status) {
+  return startServer((req, url, send) => {
+    if (req.method === 'POST' && url.pathname === projectDeployPath) {
+      return send(202, {
+        deploy_id: RUN_ID,
+        name: 'my-app',
+        version: '1.5.1',
+        status_url: projectStatusPath,
+        message: 'Deployment started',
+      });
+    }
+    if (req.method === 'GET' && url.pathname === projectStatusPath) {
+      return send(200, { deploy_id: RUN_ID, version: '1.5.1', previous_version: '1.5.0', rolled_back: false, ...status });
+    }
+    return send(404, { error: 'not found' });
+  });
+}
+
+test('project-id: success uses the compose-projects routes and reports the version', async (t) => {
+  const { server, state, base } = await projectServer({
+    state: 'succeeded',
+    steps: [
+      { step: 'pull', label: 'Pull images', status: 'done' },
+      { step: 'health', label: 'Check health', status: 'done' },
+    ],
+    // Not this workflow's commit: the warning is for git deployments only.
+    commit: '0000000000000000000000000000000000000000',
+  });
+  t.after(() => server.close());
+
+  const r = await runAction(base, PROJECT);
+  assert.equal(r.code, 0, r.stdout + r.stderr);
+  assert.equal(r.outputs['deploy-id'], RUN_ID);
+  assert.equal(r.outputs.state, 'succeeded');
+  assert.equal(r.outputs.version, '1.5.1');
+  assert.ok(state.requests.every((x) => x.endsWith('/token') || x.includes(`/compose-projects/${PROJECT_ID}/`)));
+  assert.match(r.stdout, /Started 'my-app' at version 1\.5\.1/);
+  assert.match(r.stdout, /✓ Check health/);
+  assert.match(r.stdout, /::notice::Deployed my-app version 1\.5\.1/);
+  assert.doesNotMatch(r.stdout, /::warning::/);
+  assert.match(r.summary, /\| Project \| my-app \|/);
+  assert.match(r.summary, /\| Version \| 1\.5\.1 \|/);
+  assert.doesNotMatch(r.summary, /Branch|Commit/);
+});
+
+test('project-id: a rolled back deploy fails and names the first failed step', async (t) => {
+  const { server, base } = await projectServer({
+    state: 'failed',
+    rolled_back: true,
+    steps: [
+      { step: 'up', label: 'Start containers', status: 'done' },
+      { step: 'health', label: 'Check health', status: 'error' },
+      { step: 'rollback', label: 'Roll back', status: 'done' },
+    ],
+  });
+  t.after(() => server.close());
+
+  const r = await runAction(base, PROJECT);
+  assert.equal(r.code, 1);
+  assert.equal(r.outputs.state, 'failed');
+  assert.equal(r.outputs.version, '1.5.1');
+  assert.match(r.stdout, /::error::Deployment failed at "Check health"\. The previous version \(1\.5\.0\) is in use\./);
+  assert.match(r.summary, /\| Rolled back \| yes \|/);
+});
+
+test('project-id: a failed rollback is not reported as rolled back', async (t) => {
+  const { server, base } = await projectServer({
+    state: 'failed',
+    steps: [
+      { step: 'health', label: 'Check health', status: 'error' },
+      { step: 'rollback', label: 'Roll back', status: 'error' },
+    ],
+  });
+  t.after(() => server.close());
+
+  const r = await runAction(base, PROJECT);
+  assert.equal(r.code, 1);
+  assert.match(r.stdout, /::error::Deployment failed at "Check health"\. DockPanel could not confirm/);
+  assert.match(r.summary, /\| Rolled back \| no \|/);
+});
+
+test('project-id: a failure without steps claims nothing about the server', async (t) => {
+  const { server, base } = await projectServer({ state: 'failed', previous_version: null, steps: [] });
+  t.after(() => server.close());
+
+  const r = await runAction(base, PROJECT);
+  assert.equal(r.code, 1);
+  assert.match(r.stdout, /::error::Deployment failed\. The reason is in the project's history in DockPanel\./);
+});
+
+test('project-id without waiting still reports the version', async (t) => {
+  const { server, state, base } = await projectServer({ state: 'running', steps: [] });
+  t.after(() => server.close());
+
+  const r = await runAction(base, { ...PROJECT, INPUT_WAIT: 'false' });
+  assert.equal(r.code, 0, r.stdout + r.stderr);
+  assert.equal(r.outputs.state, 'running');
+  assert.equal(r.outputs.version, '1.5.1');
+  assert.ok(!state.requests.some((x) => x.includes('/deploys/')));
+});
+
+test('deploy-id and project-id: exactly one is accepted', async (t) => {
+  const { server, state, base } = await projectServer({ state: 'succeeded', steps: [] });
+  t.after(() => server.close());
+
+  const both = await runAction(base, { 'INPUT_PROJECT-ID': PROJECT_ID });
+  assert.equal(both.code, 1);
+  assert.match(both.stdout, /::error::Set either 'deploy-id' or 'project-id', not both/);
+
+  const none = await runAction(base, { 'INPUT_DEPLOY-ID': '' });
+  assert.equal(none.code, 1);
+  assert.match(none.stdout, /::error::Input 'deploy-id' .* or 'project-id' .* is required/);
+
+  assert.deepEqual(state.requests, [], 'nothing is sent for a wrong input');
+});
+
+test('deploy-id does not set the version output', async (t) => {
+  const { server, base } = await startServer((req, url, send) => {
+    if (req.method === 'POST' && url.pathname === deployPath) return accepted(send);
+    return send(200, { deploy_id: RUN_ID, state: 'succeeded', steps: [], commit: SHA });
+  });
+  t.after(() => server.close());
+
+  const r = await runAction(base);
+  assert.equal(r.code, 0, r.stdout + r.stderr);
+  assert.ok(!('version' in r.outputs));
+  assert.match(r.stdout, /Started 'my-app' on branch main/);
+  assert.match(r.summary, /\| Deployment \| my-app \|/);
+  assert.match(r.summary, /\| Branch \| main \|/);
+});

@@ -1,6 +1,6 @@
 # API Reference
 
-DockPanel exposes 862 REST endpoints (557 backend + 305 agent) across 50+ categories — the figure derived from the two routers in `FEATURES.md` §Verified Metrics, which owns it. The tables below document the commonly used subset, not every route. All endpoints except `/api/health`, `/api/branding`, `/api/auth/setup-status`, and `/api/auth/login` require authentication.
+DockPanel exposes 872 REST endpoints (565 backend + 307 agent) across 50+ categories — the figure derived from the two routers in `FEATURES.md` §Verified Metrics, which owns it. The tables below document the commonly used subset, not every route. All endpoints except `/api/health`, `/api/branding`, `/api/auth/setup-status`, and `/api/auth/login` require authentication.
 
 ## Authentication
 
@@ -490,6 +490,64 @@ looked up for two hours.
 | `404` | no enabled trust policy for this deployment (the same answer whether or not the deployment exists) |
 | `409` | the deployment requires approval, a critical/major incident is open on a monitor of this deployment's domain, or a deploy is already in progress |
 | `502` | GitHub's signing keys could not be fetched, or the target server is unreachable |
+
+---
+
+## Compose Projects (13 endpoints)
+
+Docker Compose projects that already exist in a folder on a server. Admin only; each
+administrator sees their own projects.
+
+### `POST /api/compose-projects`
+Register a project on the server named by `server_id`, or on the selected one
+(`X-Server-Id`) when it is absent. The folder is checked first; nothing is deployed.
+
+```json
+{
+  "name": "my-app",
+  "directory": "/home/ubuntu/projects/my-app",
+  "env_var": "IMAGE_TAG",
+  "service": "app",
+  "tag_prefix": "v",
+  "health_timeout_secs": 120
+}
+```
+
+`tag_prefix` defaults to `v` and may be empty. `health_timeout_secs` is 10 to 900, default
+120. The answer adds `id`, `server_id`, `current_version`, `status` (`idle`, `deploying` or
+`failed`), `last_deployed_at`, `created_at` and `updated_at`. A folder that cannot be deployed
+(no compose file, no `.env`, the variable not set exactly once, no such service) is refused
+with `422` and the reason.
+
+### `POST /api/compose-projects/{id}/deploy`
+`{"version": "1.5.1"}` — an image tag. Answers `202` with `{"deploy_id": "…"}`, or `409` while
+another deploy of the project runs.
+
+| Method | Path | Purpose |
+|--------|------|---------|
+| GET | `/api/compose-projects` | List projects on the selected server |
+| GET | `/api/compose-projects/{id}` | Details |
+| PUT | `/api/compose-projects/{id}` | Replace the settings; the server cannot change |
+| DELETE | `/api/compose-projects/{id}` | Forget the project — its folder and containers are left alone; `409` while a deploy runs |
+| GET | `/api/compose-projects/{id}/deploys` | The last 50 deploys, newest first, with each step's output |
+| GET | `/api/compose-projects/{id}/deploys/{deploy_id}` | One deploy |
+| GET | `/api/compose-projects/{id}/oidc` | GitHub Actions trust policy, in the shape of a Git Deploy's |
+| PUT | `/api/compose-projects/{id}/oidc` | Create or replace it — `ref_pattern` is required and must start with `refs/tags/` |
+| DELETE | `/api/compose-projects/{id}/oidc` | Remove it |
+| POST | `/api/oidc/github/compose-projects/{id}/deploy` | Start a deploy — `Authorization: Bearer <GitHub OIDC token>` |
+| GET | `/api/oidc/github/compose-projects/{id}/deploys/{deploy_id}` | Progress of that deploy — same bearer token |
+
+A deploy is `{id, version, previous_version, status, rolled_back, error, steps, triggered_by,
+details, created_at, finished_at}` with `status` one of `running`, `succeeded`, `failed` or
+`unknown`. `rolled_back` is true only when the previous version is confirmed to be in use; it
+says nothing about database migrations, which are not undone.
+
+The two `/api/oidc/github/…` routes follow the rules under *GitHub Actions OIDC deploys*
+above, with these differences. The version is the token's tag without `tag_prefix`; the
+request body is ignored, and a ref that holds no version gets `403`. `POST` answers
+`{deploy_id, name, version, status_url, message}`, or `422` when the project cannot be
+deployed as it is on the server. The status route answers `{deploy_id, state, steps, version,
+previous_version, rolled_back, commit}`, with `commit` always `null`, and has no two-hour limit.
 
 ---
 

@@ -2,8 +2,12 @@ import { useEffect, useState } from "react";
 import { api } from "../api";
 import ConfirmDialog from "./ConfirmDialog";
 
+/** What a trust policy lets a workflow deploy. */
+export type OidcTarget =
+  | { kind: "git-deploy"; id: string; name: string; branch: string }
+  | { kind: "compose-project"; id: string; name: string; tagPrefix: string };
+
 interface OidcTrust {
-  git_deploy_id: string;
   repository: string;
   repository_id: string | null;
   ref_pattern: string | null;
@@ -26,18 +30,24 @@ interface OidcResponse {
 const INPUT_CLASS =
   "w-full px-3 py-2 border border-dark-500 rounded-lg text-sm font-mono focus:ring-2 focus:ring-accent-500 outline-none";
 
+/** The ref a blank field stands for. */
+const defaultRef = (target: OidcTarget) =>
+  target.kind === "git-deploy" ? `refs/heads/${target.branch}` : `refs/tags/${target.tagPrefix}*`;
+
 /** A double-quoted YAML scalar: `prod #1` unquoted would be read as `prod`. */
 const quote = (s: string) => JSON.stringify(s);
 
+// `+` and a leading `!` are operators in a workflow's ref filter.
+const escapeFilter = (name: string) => name.replace(/\+|^!/g, "\\$&");
+
 /** The `on:` trigger whose refs the trust policy accepts, or null when no event has any. */
-function trigger(refPattern: string | null, branch: string): string[] | null {
-  const ref = refPattern ?? `refs/heads/${branch}`;
+function trigger(ref: string): string[] | null {
   const isPrefix = ref.endsWith("*");
   const covers = (space: string) => ref.startsWith(space) || (isPrefix && space.startsWith(ref.slice(0, -1)));
   const filter = (space: string) => {
     if (!ref.startsWith(space)) return quote("**");
-    // `+` and a leading `!` are operators in a filter. The policy's `*` also matches `/`, which is `**` there.
-    const name = ref.slice(space.length, isPrefix ? -1 : undefined).replace(/\+|^!/g, "\\$&");
+    // The policy's `*` also matches `/`, which is `**` there.
+    const name = escapeFilter(ref.slice(space.length, isPrefix ? -1 : undefined));
     return quote(isPrefix ? `${name}**` : name);
   };
   if (covers("refs/tags/")) return ["  push:", `    tags: [${filter("refs/tags/")}]`];
@@ -46,8 +56,50 @@ function trigger(refPattern: string | null, branch: string): string[] | null {
   return null;
 }
 
-function buildWorkflow(trust: OidcTrust, action: string, branch: string, origin: string): string | null {
-  const on = trigger(trust.ref_pattern, branch);
+/**
+ * The trigger for a compose project: tags that the policy accepts and that start
+ * with the project's prefix, since any other tag holds no version.
+ */
+function tagTrigger(ref: string, tagPrefix: string): string[] | null {
+  if (!ref.startsWith("refs/tags/")) return null;
+  const tag = ref.slice("refs/tags/".length);
+  const isPrefix = tag.endsWith("*");
+  const stem = isPrefix ? tag.slice(0, -1) : tag;
+  const start = isPrefix && tagPrefix.startsWith(stem) ? tagPrefix : stem;
+  if (!start.startsWith(tagPrefix)) return null;
+  return ["  push:", `    tags: [${quote(escapeFilter(start) + (isPrefix ? "*" : ""))}]`];
+}
+
+/** An example job that publishes the image the deploy then pulls. */
+function imageJob(repository: string, tagPrefix: string): string[] {
+  return [
+    "  # Builds the image and pushes it under the tag's version. Use your own job if you have one.",
+    "  image:",
+    "    runs-on: ubuntu-latest",
+    "    permissions:",
+    "      contents: read",
+    "      packages: write",
+    "    steps:",
+    "      - uses: actions/checkout@v4",
+    "      - uses: docker/login-action@v3",
+    "        with:",
+    "          registry: ghcr.io",
+    "          username: ${{ github.actor }}",
+    "          password: ${{ secrets.GITHUB_TOKEN }}",
+    "      - run: |",
+    '          image="$IMAGE:${GITHUB_REF_NAME#"$TAG_PREFIX"}"',
+    '          docker build -t "$image" .',
+    '          docker push "$image"',
+    "        env:",
+    `          IMAGE: ${quote(`ghcr.io/${repository.toLowerCase()}`)} # the image your compose file names`,
+    `          TAG_PREFIX: ${quote(tagPrefix)}`,
+  ];
+}
+
+function buildWorkflow(trust: OidcTrust, action: string, target: OidcTarget, origin: string): string | null {
+  const ref = trust.ref_pattern ?? defaultRef(target);
+  const isProject = target.kind === "compose-project";
+  const on = isProject ? tagTrigger(ref, target.tagPrefix) : trigger(ref);
   if (!on) return null;
   const lines = [
     "name: Deploy",
@@ -57,7 +109,9 @@ function buildWorkflow(trust: OidcTrust, action: string, branch: string, origin:
     "  id-token: write",
     "  contents: read",
     "jobs:",
+    ...(isProject ? imageJob(trust.repository, target.tagPrefix) : []),
     "  deploy:",
+    ...(isProject ? ["    needs: image"] : []),
     "    runs-on: ubuntu-latest",
   ];
   if (trust.environment) lines.push(`    environment: ${quote(trust.environment)}`);
@@ -66,21 +120,17 @@ function buildWorkflow(trust: OidcTrust, action: string, branch: string, origin:
     `      - uses: ${action}`,
     "        with:",
     `          panel-url: ${quote(origin)}`,
-    `          deploy-id: ${quote(trust.git_deploy_id)}`,
+    `          ${isProject ? "project-id" : "deploy-id"}: ${quote(target.id)}`,
   );
   if (trust.audience && trust.audience !== origin) lines.push(`          audience: ${quote(trust.audience)}`);
   return lines.join("\n") + "\n";
 }
 
-export default function GithubOidcTrust({
-  deployId,
-  deployName,
-  branch,
-}: {
-  deployId: string;
-  deployName: string;
-  branch: string;
-}) {
+/** Render it with the target's id as `key`, so that a save in flight cannot fill another target's form. */
+export default function GithubOidcTrust({ target }: { target: OidcTarget }) {
+  const isProject = target.kind === "compose-project";
+  const noun = isProject ? "project" : "app";
+  const path = `/${isProject ? "compose-projects" : "git-deploys"}/${target.id}/oidc`;
   const [data, setData] = useState<OidcResponse | null>(null);
   const [loading, setLoading] = useState(true);
   const [loadError, setLoadError] = useState("");
@@ -97,7 +147,7 @@ export default function GithubOidcTrust({
 
   const fillForm = (trust: OidcTrust | null) => {
     setRepository(trust?.repository ?? "");
-    setRefPattern(trust?.ref_pattern ?? "");
+    setRefPattern(trust?.ref_pattern ?? (isProject ? defaultRef(target) : ""));
     setEnvironment(trust?.environment ?? "");
     // Show the audience blank when it is the default, so "blank = default" holds.
     // The default is this page's origin: the snippet hands the action that as
@@ -113,7 +163,7 @@ export default function GithubOidcTrust({
     setMessage({ text: "", type: "" });
     setConfirmRemove(false);
     api
-      .get<OidcResponse>(`/git-deploys/${deployId}/oidc`)
+      .get<OidcResponse>(path)
       .then((res) => {
         if (cancelled) return;
         setData(res);
@@ -128,16 +178,17 @@ export default function GithubOidcTrust({
     return () => {
       cancelled = true;
     };
-  }, [deployId]);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [path]);
 
   const handleSave = async () => {
     if (!data) return;
     setSaving(true);
     setMessage({ text: "", type: "" });
     try {
-      const trust = await api.put<OidcTrust>(`/git-deploys/${deployId}/oidc`, {
+      const trust = await api.put<OidcTrust>(path, {
         repository: repository.trim(),
-        ref_pattern: refPattern.trim() || null,
+        ref_pattern: refPattern.trim() || (isProject ? defaultRef(target) : null),
         environment: environment.trim() || null,
         audience: audience.trim() || window.location.origin,
         enabled,
@@ -158,7 +209,7 @@ export default function GithubOidcTrust({
     setRemoving(true);
     setMessage({ text: "", type: "" });
     try {
-      await api.delete(`/git-deploys/${deployId}/oidc`);
+      await api.delete(path);
       setData({ ...data, trust: null });
       fillForm(null);
       setMessage({ text: "GitHub Actions trust removed.", type: "success" });
@@ -181,14 +232,14 @@ export default function GithubOidcTrust({
 
   const trust = data?.trust ?? null;
   const origin = window.location.origin;
-  const workflow = data && trust ? buildWorkflow(trust, data.action, branch, origin) : null;
+  const workflow = data && trust ? buildWorkflow(trust, data.action, target, origin) : null;
 
   return (
     <div className="bg-dark-800 rounded-lg border border-dark-500 overflow-hidden">
       <div className="px-5 py-4 border-b border-dark-600">
         <h2 className="text-xs font-medium text-dark-300 uppercase font-mono tracking-widest">GitHub Actions (OIDC)</h2>
         <p className="text-xs text-dark-200 mt-1">
-          Let a GitHub Actions workflow deploy this app with a short-lived OIDC token — no secrets stored in GitHub.
+          Let a GitHub Actions workflow deploy this {noun} with a short-lived OIDC token — no secrets stored in GitHub.
         </p>
       </div>
       <div className="p-5 space-y-4">
@@ -223,21 +274,29 @@ export default function GithubOidcTrust({
                   spellCheck={false}
                   className={INPUT_CLASS}
                 />
-                <p className="text-xs text-dark-300 mt-1">The GitHub repository whose workflows may deploy this app.</p>
+                <p className="text-xs text-dark-300 mt-1">The GitHub repository whose workflows may deploy this {noun}.</p>
               </div>
               <div>
                 <label className="block text-sm font-medium text-dark-100 mb-1">Ref</label>
                 <input
                   value={refPattern}
                   onChange={(e) => setRefPattern(e.target.value)}
-                  placeholder={`refs/heads/${branch}`}
+                  placeholder={defaultRef(target)}
                   spellCheck={false}
                   className={INPUT_CLASS}
                 />
-                <p className="text-xs text-dark-300 mt-1">
-                  Blank = this deploy's branch. A full ref, or a prefix ending in <code className="font-mono">*</code> such as{" "}
-                  <code className="font-mono">refs/tags/v*</code>.
-                </p>
+                {target.kind === "compose-project" ? (
+                  <p className="text-xs text-dark-300 mt-1">
+                    Which tags may deploy. Must start with <code className="font-mono">refs/tags/</code>. The tag holds the
+                    version: <code className="font-mono">{target.tagPrefix}1.5.1</code> deploys{" "}
+                    <code className="font-mono">1.5.1</code>.
+                  </p>
+                ) : (
+                  <p className="text-xs text-dark-300 mt-1">
+                    Blank = this deploy's branch. A full ref, or a prefix ending in <code className="font-mono">*</code> such as{" "}
+                    <code className="font-mono">refs/tags/v*</code>.
+                  </p>
+                )}
               </div>
               <div>
                 <label className="block text-sm font-medium text-dark-100 mb-1">Environment <span className="text-dark-300 font-normal">(optional)</span></label>
@@ -290,7 +349,8 @@ export default function GithubOidcTrust({
             )}
 
             <p className="text-xs text-dark-300">
-              Issuer <code className="font-mono">{data.issuer}</code>. Deploys that require approval cannot be deployed via OIDC.
+              Issuer <code className="font-mono">{data.issuer}</code>.
+              {!isProject && " Deploys that require approval cannot be deployed via OIDC."}
             </p>
 
             <div className="flex items-center gap-2">
@@ -315,15 +375,27 @@ export default function GithubOidcTrust({
 
             {trust && !workflow && (
               <p className="text-xs text-dark-300">
-                No GitHub event runs on <code className="font-mono">{trust.ref_pattern}</code>, so there is no workflow to suggest.
-                Use a ref under <code className="font-mono">refs/heads/</code> or <code className="font-mono">refs/tags/</code>.
+                {target.kind === "compose-project" ? (
+                  <>
+                    <code className="font-mono">{trust.ref_pattern}</code> accepts no tag that starts with this project's prefix{" "}
+                    <code className="font-mono">{target.tagPrefix}</code>, so no workflow can deploy it. Change the ref to{" "}
+                    <code className="font-mono">{defaultRef(target)}</code>.
+                  </>
+                ) : (
+                  <>
+                    No GitHub event runs on <code className="font-mono">{trust.ref_pattern}</code>, so there is no workflow to suggest.
+                    Use a ref under <code className="font-mono">refs/heads/</code> or <code className="font-mono">refs/tags/</code>.
+                  </>
+                )}
               </p>
             )}
 
             {trust && workflow && (
               <div>
                 <p className="text-sm font-medium text-dark-100 mb-1">Workflow</p>
-                <p className="text-xs text-dark-300 mb-2">Save as <code className="font-mono">.github/workflows/deploy.yml</code> in {trust.repository}.</p>
+                <p className="text-xs text-dark-300 mb-2">Save as <code className="font-mono">.github/workflows/deploy.yml</code> in {trust.repository}.
+                  {isProject && " It builds the image first: change that job to fit your app. The deploy job waits for it, so the image is there to pull."}
+                </p>
                 <div className="relative">
                   <pre className="bg-dark-900 border border-dark-500 rounded-lg p-3 text-xs font-mono text-dark-100 overflow-x-auto pr-20">
                     {workflow}
@@ -345,7 +417,7 @@ export default function GithubOidcTrust({
 
       {confirmRemove && (
         <ConfirmDialog
-          label={`Remove GitHub Actions trust for "${deployName}"? Workflows in ${trust?.repository ?? "the repository"} will no longer be able to deploy it.`}
+          label={`Remove GitHub Actions trust for "${target.name}"? Workflows in ${trust?.repository ?? "the repository"} will no longer be able to deploy it.`}
           confirmLabel="Remove"
           onConfirm={handleRemove}
           onCancel={() => setConfirmRemove(false)}

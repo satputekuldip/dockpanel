@@ -6,6 +6,14 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/).
 
 ## [Unreleased]
 
+### Added — deploy a Docker Compose project that is already on the server
+
+- **Git Deploy** has a second tab, **Compose projects**, for an app that already runs with Docker Compose in a folder on a server. You enter the folder, the variable in its `.env` that holds the version, and the service to check. Deploying a version changes that variable, pulls the images, runs `docker compose up -d` and waits for the service to be healthy. If a step fails, the version before is put back, and the history says so. Database migrations are not undone.
+- A GitHub Actions workflow can deploy a project with OIDC, with no stored secret: the action in `integrations/github-action` takes `project-id` instead of `deploy-id`, and has a new output `version`. The version is read from the release tag in GitHub's signed token, so the workflow cannot ask for another one. Workflows that use `deploy-id` are unchanged.
+- `compose.yml` and the rest of `.env` stay yours to maintain, and deleting a project in the panel leaves its folder and containers alone. An image in a private registry needs a login under **Docker Apps → Registries**.
+- Remote servers need their agent updated before they can have compose projects.
+- API: `/api/compose-projects` and the routes below it, `POST /api/oidc/github/compose-projects/{id}/deploy` and `GET /api/oidc/github/compose-projects/{id}/deploys/{deploy_id}`.
+
 ## [2.275.2] - 2027-01-01
 
 ### Fixed — a deploy that failed with an error left nothing in the deploy log

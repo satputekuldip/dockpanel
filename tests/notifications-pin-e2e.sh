@@ -310,10 +310,10 @@ nav = open(sys.argv[1]).read()
 admin_only = {m.group(1) for m in re.finditer(r'to:\s*"([^"]+)"[^}]*adminOnly:\s*true', nav)}
 if len(admin_only) < 3:
     print("NAV-PARSE-FAILED"); raise SystemExit
-# `git_deploys` rows are created behind `require_admin` and store the creating
+# `git_deploys` and `compose_projects` rows are created behind `require_admin` and store the creating
 # admin's id, so `Some(user_id)` there is always an administrator. Recorded so it
 # stays a decision rather than an oversight.
-ALLOW = {("routes/git_deploys.rs", "/git-deploys")}
+ALLOW = {("routes/git_deploys.rs", "/git-deploys"), ("routes/compose_projects.rs", "/git-deploys")}
 bad, checked = [], 0
 for dirpath, _, files in os.walk(sys.argv[2]):
     for fn in files:

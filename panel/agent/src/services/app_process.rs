@@ -44,7 +44,7 @@ pub fn owned_service_name(domain: &str) -> Option<String> {
 }
 
 /// Where every installer puts the agent; app units start through it.
-const AGENT_BIN: &str = "/usr/local/bin/dockpanel-agent";
+pub(crate) const AGENT_BIN: &str = "/usr/local/bin/dockpanel-agent";
 
 /// An old unit's text with `.env` loaded by the app's own user instead of PID1,
 /// or `None` when there is nothing to change.

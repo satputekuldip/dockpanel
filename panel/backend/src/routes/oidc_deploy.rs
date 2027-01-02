@@ -45,7 +45,7 @@ const RUN_RETENTION: Duration = Duration::from_secs(2 * 3600);
 /// The action as a workflow should reference it: the copy released with this panel.
 const ACTION: &str = concat!("ovexro/dockpanel/integrations/github-action@v", env!("CARGO_PKG_VERSION"));
 /// What `git_deploy_history.triggered_by` says for these deploys.
-const TRIGGERED_BY: &str = "github-oidc";
+pub(crate) const TRIGGERED_BY: &str = "github-oidc";
 
 // ── Trust policy ────────────────────────────────────────────────────────────
 
@@ -124,6 +124,53 @@ fn blank_to_none(v: Option<String>) -> Option<String> {
     v.map(|s| s.trim().to_string()).filter(|s| !s.is_empty())
 }
 
+/// What the panel shows of a trust policy: the policy and what a workflow needs.
+pub(crate) fn trust_view(trust: Option<impl Serialize>, base_url: &str) -> Json<serde_json::Value> {
+    Json(serde_json::json!({
+        "trust": trust,
+        "action": ACTION,
+        "issuer": GITHUB_ISSUER,
+        "default_audience": default_audience(base_url),
+    }))
+}
+
+impl TrustBody {
+    /// Trimmed, with the default audience filled in, or refused with a reason.
+    pub(crate) fn checked(self, base_url: &str) -> Result<CheckedTrust, ApiError> {
+        let repository = self.repository.trim().to_string();
+        if !is_valid_repository(&repository) {
+            return Err(err(StatusCode::BAD_REQUEST, "Repository must be 'owner/repo'"));
+        }
+        let ref_pattern = blank_to_none(self.ref_pattern);
+        if let Some(p) = &ref_pattern
+            && !is_valid_ref_pattern(p)
+        {
+            return Err(err(
+                StatusCode::BAD_REQUEST,
+                "Ref must be a full ref such as 'refs/heads/main', or a prefix ending in '*' such as 'refs/tags/v*'",
+            ));
+        }
+        let environment = blank_to_none(self.environment);
+        if environment.as_deref().is_some_and(|e| e.len() > 255) {
+            return Err(err(StatusCode::BAD_REQUEST, "Environment name is too long"));
+        }
+        let audience = blank_to_none(self.audience).unwrap_or_else(|| default_audience(base_url));
+        if audience.len() > 255 {
+            return Err(err(StatusCode::BAD_REQUEST, "Audience is too long"));
+        }
+        Ok(CheckedTrust { repository, ref_pattern, environment, audience, enabled: self.enabled })
+    }
+}
+
+/// A [`TrustBody`] that passed [`TrustBody::checked`].
+pub(crate) struct CheckedTrust {
+    pub repository: String,
+    pub ref_pattern: Option<String>,
+    pub environment: Option<String>,
+    pub audience: String,
+    pub enabled: bool,
+}
+
 async fn owned_deploy(state: &AppState, id: Uuid, user_id: Uuid) -> Result<GitDeploy, ApiError> {
     sqlx::query_as::<_, GitDeploy>(&format!("{GIT_DEPLOY_SELECT} WHERE d.id = $1 AND d.user_id = $2"))
         .bind(id)
@@ -147,12 +194,7 @@ pub async fn get_trust(
         .fetch_optional(&state.db)
         .await
         .map_err(|e| internal_error("oidc trust", e))?;
-    Ok(Json(serde_json::json!({
-        "trust": trust,
-        "action": ACTION,
-        "issuer": GITHUB_ISSUER,
-        "default_audience": default_audience(&state.config.base_url),
-    })))
+    Ok(trust_view(trust, &state.config.base_url))
 }
 
 /// PUT /api/git-deploys/{id}/oidc — create or replace the trust policy.
@@ -166,27 +208,8 @@ pub async fn put_trust(
     require_admin(&claims.role)?;
     let deploy = owned_deploy(&state, id, claims.sub).await?;
 
-    let repository = body.repository.trim().to_string();
-    if !is_valid_repository(&repository) {
-        return Err(err(StatusCode::BAD_REQUEST, "Repository must be 'owner/repo'"));
-    }
-    let ref_pattern = blank_to_none(body.ref_pattern);
-    if let Some(p) = &ref_pattern
-        && !is_valid_ref_pattern(p)
-    {
-        return Err(err(
-            StatusCode::BAD_REQUEST,
-            "Ref must be a full ref such as 'refs/heads/main', or a prefix ending in '*' such as 'refs/tags/v*'",
-        ));
-    }
-    let environment = blank_to_none(body.environment);
-    if environment.as_deref().is_some_and(|e| e.len() > 255) {
-        return Err(err(StatusCode::BAD_REQUEST, "Environment name is too long"));
-    }
-    let audience = blank_to_none(body.audience).unwrap_or_else(|| default_audience(&state.config.base_url));
-    if audience.len() > 255 {
-        return Err(err(StatusCode::BAD_REQUEST, "Audience is too long"));
-    }
+    let CheckedTrust { repository, ref_pattern, environment, audience, enabled } =
+        body.checked(&state.config.base_url)?;
 
     // Changing the repository drops the pinned id: it belonged to the old one.
     let trust: OidcTrust = sqlx::query_as(
@@ -206,7 +229,7 @@ pub async fn put_trust(
     .bind(&ref_pattern)
     .bind(&environment)
     .bind(&audience)
-    .bind(body.enabled)
+    .bind(enabled)
     .fetch_one(&state.db)
     .await
     .map_err(|e| internal_error("oidc trust", e))?;
@@ -216,7 +239,7 @@ pub async fn put_trust(
         "repository={repository} ref={} environment={} enabled={}",
         ref_pattern.as_deref().unwrap_or("(deploy branch)"),
         environment.as_deref().unwrap_or("(any)"),
-        body.enabled
+        enabled
     );
     activity::log_activity(
         &state.db, claims.sub, &claims.email, "git_deploy.oidc_trust.set",
@@ -280,13 +303,51 @@ pub struct GithubClaims {
     pub exp: i64,
 }
 
-/// Why these claims do not satisfy the policy, or `None` when they do.
-/// Pure, so the rules are tested without a signed token.
+impl GithubClaims {
+    /// Who asked for the deploy, for the activity log.
+    pub(crate) fn details(&self) -> String {
+        format!(
+            "repository={} ref={} sha={} actor={} event={} run_id={} workflow={} environment={}",
+            self.repository,
+            self.git_ref,
+            self.sha.as_deref().unwrap_or("-"),
+            self.actor.as_deref().unwrap_or("-"),
+            self.event_name.as_deref().unwrap_or("-"),
+            self.run_id.as_deref().unwrap_or("-"),
+            self.workflow_ref.as_deref().unwrap_or("-"),
+            self.environment.as_deref().unwrap_or("-"),
+        )
+    }
+}
+
+/// What a token's claims are held to, whichever kind of deployment it is for.
+pub(crate) struct Policy<'a> {
+    pub repository: &'a str,
+    pub repository_id: Option<&'a str>,
+    pub ref_pattern: &'a str,
+    pub environment: Option<&'a str>,
+}
+
+/// Why these claims do not satisfy the trust, or `None` when they do.
 pub(crate) fn policy_refusal(trust: &OidcTrust, deploy_branch: &str, c: &GithubClaims) -> Option<String> {
-    if !c.repository.eq_ignore_ascii_case(&trust.repository) {
+    let branch_ref = format!("refs/heads/{deploy_branch}");
+    claims_refusal(
+        &Policy {
+            repository: &trust.repository,
+            repository_id: trust.repository_id.as_deref(),
+            ref_pattern: trust.ref_pattern.as_deref().unwrap_or(&branch_ref),
+            environment: trust.environment.as_deref(),
+        },
+        c,
+    )
+}
+
+/// Pure, so the rules are tested without a signed token.
+pub(crate) fn claims_refusal(trust: &Policy<'_>, c: &GithubClaims) -> Option<String> {
+    if !c.repository.eq_ignore_ascii_case(trust.repository) {
         return Some(format!("repository '{}' is not trusted by this deployment", c.repository));
     }
-    if let (Some(pinned), Some(got)) = (&trust.repository_id, &c.repository_id)
+    if let (Some(pinned), Some(got)) = (trust.repository_id, c.repository_id.as_deref())
         && pinned != got
     {
         return Some(format!(
@@ -298,15 +359,12 @@ pub(crate) fn policy_refusal(trust: &OidcTrust, deploy_branch: &str, c: &GithubC
     if trust.repository_id.is_some() && c.repository_id.is_none() {
         return Some("token carries no repository_id".into());
     }
-    let pattern = trust
-        .ref_pattern
-        .clone()
-        .unwrap_or_else(|| format!("refs/heads/{deploy_branch}"));
-    if !ref_matches(&pattern, &c.git_ref) {
+    let pattern = trust.ref_pattern;
+    if !ref_matches(pattern, &c.git_ref) {
         return Some(format!("ref '{}' does not match the trusted ref '{pattern}'", c.git_ref));
     }
-    if let Some(env) = &trust.environment
-        && c.environment.as_deref() != Some(env.as_str())
+    if let Some(env) = trust.environment
+        && c.environment.as_deref() != Some(env)
     {
         return Some(format!(
             "this deployment only trusts jobs in the '{env}' environment (got {})",
@@ -417,17 +475,51 @@ fn bearer(headers: &HeaderMap) -> Option<&str> {
     scheme.eq_ignore_ascii_case("bearer").then_some(token.trim())
 }
 
+pub(crate) fn required_bearer(headers: &HeaderMap) -> Result<&str, ApiError> {
+    bearer(headers)
+        .ok_or_else(|| err(StatusCode::UNAUTHORIZED, "Missing 'Authorization: Bearer <GitHub OIDC token>'"))
+}
+
+/// The claims of a token that GitHub signed for `audience` and that is valid now.
+pub(crate) async fn verified_claims(token: &str, audience: &str) -> Result<GithubClaims, ApiError> {
+    let header = jsonwebtoken::decode_header(token)
+        .map_err(|_| err(StatusCode::UNAUTHORIZED, "Token is not a JWT"))?;
+    if header.alg != Algorithm::RS256 {
+        return Err(err(StatusCode::UNAUTHORIZED, "Token must be signed with RS256"));
+    }
+    let kid = header
+        .kid
+        .ok_or_else(|| err(StatusCode::UNAUTHORIZED, "Token has no key id"))?;
+    let key = github_key(&kid).await?;
+    decode_claims(token, &key, audience)
+        .map_err(|why| err(StatusCode::UNAUTHORIZED, &format!("Rejected: {why}")))
+}
+
+/// The caller's `Idempotency-Key`, when it sent a usable one.
+pub(crate) fn idempotency_key(headers: &HeaderMap) -> Option<String> {
+    headers
+        .get("idempotency-key")
+        .and_then(|v| v.to_str().ok())
+        .filter(|k| !k.is_empty() && k.len() <= 128)
+        .map(str::to_string)
+}
+
 /// Spend a token: true once per `jti`, across panel restarts.
 ///
 /// Runs inside the transaction that takes the deploy lock, so a token is spent
 /// exactly when a deploy starts: a refused request rolls it back, and a concurrent
 /// replay waits on the unique `jti` until the first one has decided.
-async fn spend_jti(conn: &mut sqlx::PgConnection, jti: &str, exp: i64) -> Result<bool, sqlx::Error> {
+pub(crate) async fn spend_jti(conn: &mut sqlx::PgConnection, jti: &str, exp: i64) -> Result<bool, sqlx::Error> {
     // An hour past expiry, so a database clock that runs ahead of this one cannot
     // drop a token that is still accepted.
-    sqlx::query("DELETE FROM git_deploy_oidc_spent_tokens WHERE expires_at < NOW() - INTERVAL '1 hour'")
-        .execute(&mut *conn)
-        .await?;
+    // Locked rows are another start's to drop: waiting for them could deadlock.
+    sqlx::query(
+        "DELETE FROM git_deploy_oidc_spent_tokens WHERE jti IN (\
+           SELECT jti FROM git_deploy_oidc_spent_tokens \
+           WHERE expires_at < NOW() - INTERVAL '1 hour' FOR UPDATE SKIP LOCKED)",
+    )
+    .execute(&mut *conn)
+    .await?;
     let expires_at = chrono::DateTime::from_timestamp(exp.saturating_add(LEEWAY_SECS as i64), 0)
         .unwrap_or(chrono::DateTime::<chrono::Utc>::MAX_UTC);
     let r = sqlx::query(
@@ -454,8 +546,7 @@ fn no_trust() -> ApiError {
 }
 
 async fn verify(state: &AppState, headers: &HeaderMap, id: Uuid) -> Result<Verified, ApiError> {
-    let token = bearer(headers)
-        .ok_or_else(|| err(StatusCode::UNAUTHORIZED, "Missing 'Authorization: Bearer <GitHub OIDC token>'"))?;
+    let token = required_bearer(headers)?;
 
     let trust: OidcTrust = sqlx::query_as(&format!("{TRUST_SELECT} WHERE git_deploy_id = $1 AND enabled"))
         .bind(id)
@@ -468,17 +559,7 @@ async fn verify(state: &AppState, headers: &HeaderMap, id: Uuid) -> Result<Verif
     // text in the workflow file, so a per-deployment limit would let anyone who can
     // read that file lock the real workflow out, and an RS256 signature is not
     // something repeated attempts can guess.
-    let header = jsonwebtoken::decode_header(token)
-        .map_err(|_| err(StatusCode::UNAUTHORIZED, "Token is not a JWT"))?;
-    if header.alg != Algorithm::RS256 {
-        return Err(err(StatusCode::UNAUTHORIZED, "Token must be signed with RS256"));
-    }
-    let kid = header
-        .kid
-        .ok_or_else(|| err(StatusCode::UNAUTHORIZED, "Token has no key id"))?;
-    let key = github_key(&kid).await?;
-    let claims = decode_claims(token, &key, &trust.audience)
-        .map_err(|why| err(StatusCode::UNAUTHORIZED, &format!("Rejected: {why}")))?;
+    let claims = verified_claims(token, &trust.audience).await?;
 
     let deploy: GitDeploy = sqlx::query_as(&format!("{GIT_DEPLOY_SELECT} WHERE d.id = $1"))
         .bind(id)
@@ -566,11 +647,7 @@ async fn start(
 
     // Before anything that can refuse: a repeat asks about a deploy that already
     // started, and may well carry the token that started it.
-    let key = headers
-        .get("idempotency-key")
-        .and_then(|v| v.to_str().ok())
-        .filter(|k| !k.is_empty() && k.len() <= 128)
-        .map(str::to_string);
+    let key = idempotency_key(&headers);
     if let Some(deploy_id) = key.as_deref().and_then(|k| started_with_key(id, k)) {
         return Ok(accepted(id, deploy_id, &deploy.name, &deploy.branch));
     }
@@ -671,17 +748,7 @@ async fn start(
         .execute(&db)
         .await;
 
-    let details = format!(
-        "repository={} ref={} sha={} actor={} event={} run_id={} workflow={} environment={}",
-        claims.repository,
-        claims.git_ref,
-        claims.sha.as_deref().unwrap_or("-"),
-        claims.actor.as_deref().unwrap_or("-"),
-        claims.event_name.as_deref().unwrap_or("-"),
-        claims.run_id.as_deref().unwrap_or("-"),
-        claims.workflow_ref.as_deref().unwrap_or("-"),
-        claims.environment.as_deref().unwrap_or("-"),
-    );
+    let details = claims.details();
     let ip = crate::routes::client_ip(&headers);
     activity::log_activity(
         &db, owner, &email, "git_deploy.oidc_deploy",

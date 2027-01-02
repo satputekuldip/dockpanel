@@ -333,6 +333,9 @@ async fn main() {
     // On boot nothing is running, so any row still claiming to be is stale.
     routes::migration::finalize_analyzing_on_startup(&state.db).await;
 
+    // And again for Compose project deploys.
+    routes::compose_projects::finalize_running_on_startup(&state.db).await;
+
     // Supervised background task spawner: monitors JoinHandle, auto-restarts on panic
     // with exponential backoff, and respects shutdown signal.
     fn spawn_supervised<F, Fut>(
